@@ -23,6 +23,8 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 
 The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
 
+**F10 settings and launch overrides:** A setting may be fixed by an explicit launch override instead of its saved menu value. For example, `LARP_DISPLAY_MODE=borderless` fixes the display-mode row, and `--stream-budget 3000` fixes the stream-budget row. If F10 reports that an option is fixed, remove the corresponding override from your launcher configuration (or direct launch command/environment), then restart larp. Setting the override to another value is not the same as removing it. Values loaded by larp itself from the saved menu do not count as user-supplied environment overrides.
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
