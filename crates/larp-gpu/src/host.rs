@@ -6862,6 +6862,89 @@ fn blocked_by(
     None
 }
 
+/// Group refreshes by Arc identity in first-seen order. Small submissions
+/// keep the linear scan; for large sets build an index once so subsequent
+/// refreshes do not search every preceding owner.
+fn add_refresh_span<T>(
+    spans: &mut Vec<(std::sync::Arc<T>, usize, usize)>,
+    index: &mut FastMap<usize, usize>,
+    shadow: &std::sync::Arc<T>,
+    from: usize,
+    to: usize,
+) {
+    use std::sync::Arc;
+    const INDEX_AT: usize = 48;
+    if spans.len() < INDEX_AT {
+        if let Some(s) = spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
+            s.1 = s.1.min(from);
+            s.2 = s.2.max(to);
+            return;
+        }
+        spans.push((shadow.clone(), from, to));
+        if spans.len() == INDEX_AT {
+            index.reserve(INDEX_AT * 2);
+            index.extend(spans.iter().enumerate().map(|(i, s)| (Arc::as_ptr(&s.0) as usize, i)));
+        }
+        return;
+    }
+    let key = Arc::as_ptr(shadow) as usize;
+    let i = *index.entry(key).or_insert(spans.len());
+    if i == spans.len() {
+        spans.push((shadow.clone(), from, to));
+    } else {
+        let s = &mut spans[i];
+        s.1 = s.1.min(from);
+        s.2 = s.2.max(to);
+    }
+}
+
+#[cfg(test)]
+mod refresh_span_index_tests {
+    use super::{FastMap, add_refresh_span};
+    use std::sync::Arc;
+
+    #[test]
+    fn indexed_refreshes_match_first_seen_order_and_ranges() {
+        for count in [0usize, 1, 4, 47, 48, 49, 64, 256] {
+            // Equal values must not cause distinct allocations to be grouped.
+            let owners: Vec<_> = (0..count).map(|_| Arc::new(0u32)).collect();
+            let mut expected: Vec<(Arc<u32>, usize, usize)> = Vec::new();
+            let mut actual = Vec::new();
+            let mut index = FastMap::default();
+            for round in 0..5usize {
+                for i in 0..count {
+                    let k = if round % 2 == 0 { count - 1 - i } else { i };
+                    let owner = &owners[k];
+                    let from = 1000 - round * 20 + k;
+                    let to = 1100 + round * 40 + k;
+                    match expected.iter_mut().find(|s| Arc::ptr_eq(&s.0, owner)) {
+                        Some(s) => {
+                            s.1 = s.1.min(from);
+                            s.2 = s.2.max(to);
+                        }
+                        None => expected.push((owner.clone(), from, to)),
+                    }
+                    add_refresh_span(&mut actual, &mut index, owner, from, to);
+                }
+            }
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(&expected) {
+                assert!(Arc::ptr_eq(&a.0, &b.0));
+                assert_eq!((a.1, a.2), (b.1, b.2));
+            }
+            if count < 48 {
+                assert!(index.is_empty());
+                assert_eq!(index.capacity(), 0);
+            } else {
+                assert_eq!(index.len(), count);
+            }
+            for owner in &owners {
+                assert_eq!(Arc::strong_count(owner), 3);
+            }
+        }
+    }
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
@@ -6872,6 +6955,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    let mut index = FastMap::default();
     for list in runs {
         for step in &list.deferred().copies {
             // A range brought up to date exactly by the engine's size
@@ -6885,10 +6969,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
             if let Some((shadow, address, len)) = refreshed
                 && shadow.writes_pending()
             {
-                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
-                }
+                add_refresh_span(&mut spans, &mut index, shadow, *address, *address + *len);
             }
         }
     }
